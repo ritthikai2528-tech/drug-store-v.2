@@ -25,12 +25,51 @@ const HEADER_TH = {
   receivedBy:'ผู้รับ', totalPrice:'รวมราคา', location:'คลังที่เก็บ', warehouse:'คลังที่เก็บ'
 };
 
-// ─── GAS RPC ─────────────────────────────
-function gas(fn, ...args) {
-  return new Promise((res, rej) => {
-    google.script.run.withSuccessHandler(res).withFailureHandler(rej)[fn](...args);
+// ─── API (PHP + MySQL) ───────────────────
+// เดิมเรียก google.script.run — ตอนนี้ส่ง JSON ไปที่ api.php แทน (ชื่อฟังก์ชันและรูปแบบผลลัพธ์เหมือนเดิม)
+const API_URL = 'api.php';
+async function gas(fn, ...args) {
+  const r = await fetch(API_URL, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+    body: JSON.stringify({ fn, args })
   });
+  let res;
+  try { res = await r.json(); }
+  catch (e) { throw new Error('เซิร์ฟเวอร์ตอบกลับไม่ถูกต้อง (HTTP ' + r.status + ')'); }
+  if (res && res.authRequired && fn !== 'login' && currentUser) {
+    toast('เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่', 'warning');
+    showLoginPage();
+  }
+  return res;
 }
+
+function showLoginPage() {
+  currentUser = null;
+  showLoading(false);
+  document.getElementById('app-layout').style.display = 'none';
+  document.getElementById('login-page').style.display = 'flex';
+  const p = document.getElementById('inp-password'); if (p) p.value = '';
+}
+
+// เปิดหน้าเว็บ: ถ้ายังล็อกอินค้างอยู่ให้เข้าระบบเลย ไม่ต้องกรอกรหัสใหม่
+async function bootstrapApp() {
+  try {
+    const res = await gas('session');
+    appSettings = res.settings || {};
+    applySettings();
+    if (res.loggedIn) { currentUser = res.user; initApp(); return; }
+  } catch (e) { toast('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้: ' + e.message, 'error', 6000); }
+  showLoginPage();
+}
+document.addEventListener('DOMContentLoaded', () => {
+  bootstrapApp();
+  ['inp-username','inp-password'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
+  });
+});
 
 // ─── TOAST ───────────────────────────────
 function toast(msg, type='success', duration=3500) {
@@ -88,11 +127,9 @@ async function doLogin() {
   } catch(e) { toast('เกิดข้อผิดพลาด: '+e.message,'error'); showLoading(false); }
 }
 
-function doLogout() {
-  currentUser = null;
-  document.getElementById('app-layout').style.display = 'none';
-  document.getElementById('login-page').style.display = 'flex';
-  document.getElementById('inp-password').value = '';
+async function doLogout() {
+  try { await gas('logout'); } catch (e) {}
+  showLoginPage();
 }
 
 function applySettings() {
@@ -314,7 +351,8 @@ async function loadDashboard() {
     activeCatFilter = null;
     activeMonthFilterKey = null;
 
-    buildCharts(dashData);
+    // ถ้าโหลด Chart.js จาก CDN ไม่ได้ (เน็ตช้า/ออฟไลน์) ยังแสดงตารางและตัวเลขได้ตามปกติ
+    try { if (typeof Chart !== 'undefined') buildCharts(dashData); } catch (err) { console.warn('chart error', err); }
     renderDashboardFiltered();
   } catch(e) { console.error(e); toast('โหลด dashboard ล้มเหลว','error'); }
 }
@@ -554,8 +592,8 @@ function getAvailableLots(medId, loc) {
         lotsMap[key] = { lot: t.lot || '', exp: t.expDate || '', qty: 0 };
       }
       const q = Number(t.qty) || 0;
-      if (t.type === 'IN' || t.type === 'RETURN_GOOD') lotsMap[key].qty += q;
-      else if (['OUT', 'DEFECT', 'RETURN_DEFECT'].includes(t.type)) lotsMap[key].qty -= q;
+      if (['IN', 'RETURN_GOOD', 'TRANSFER_IN'].includes(t.type)) lotsMap[key].qty += q;
+      else if (['OUT', 'DEFECT', 'RETURN_DEFECT', 'TRANSFER_OUT'].includes(t.type)) lotsMap[key].qty -= q;
     }
   });
   return Object.values(lotsMap).filter(l => l.qty > 0).sort((a,b) => {
@@ -639,7 +677,7 @@ function onMedSelect(sel) {
 // ─── TRANSACTIONS (LOAD) ─────────────────
 async function loadTransactions(view) {
   const isReceive = view === 'receive';
-  const types = isReceive ? ['IN'] : ['OUT','RETURN_GOOD','RETURN_DEFECT','DEFECT'];
+  const types = isReceive ? ['IN'] : ['OUT','RETURN_GOOD','RETURN_DEFECT','DEFECT','TRANSFER_OUT'];
   const fromEl = document.getElementById(isReceive?'tx-date-from':'tx-out-from');
   const toEl   = document.getElementById(isReceive?'tx-date-to':'tx-out-to');
   const filters = {};
@@ -672,8 +710,8 @@ async function loadTransactions(view) {
     }
 
     if (data.length===0) { tbody.innerHTML = `<tr><td colspan="${isReceive?12:11}" class="text-center py-6 text-gray-400">ไม่พบรายการ</td></tr>`; return; }
-    const typeLabel = {IN:'รับเข้า',OUT:'เบิกจ่าย',RETURN_GOOD:'คืน(สมบูรณ์)',RETURN_DEFECT:'คืน(ชำรุด)',DEFECT:'ชำรุด'};
-    const typeColor = {IN:'#dcfce7;color:#166534',OUT:'#dbeafe;color:#1d4ed8',RETURN_GOOD:'#fef9c3;color:#713f12',RETURN_DEFECT:'#fee2e2;color:#b91c1c',DEFECT:'#fee2e2;color:#b91c1c'};
+    const typeLabel = {IN:'รับเข้า',OUT:'เบิกจ่าย',RETURN_GOOD:'คืน(สมบูรณ์)',RETURN_DEFECT:'คืน(ชำรุด)',DEFECT:'ชำรุด',TRANSFER_OUT:'ย้ายไปคลังนอก'};
+    const typeColor = {IN:'#dcfce7;color:#166534',OUT:'#dbeafe;color:#1d4ed8',RETURN_GOOD:'#fef9c3;color:#713f12',RETURN_DEFECT:'#fee2e2;color:#b91c1c',DEFECT:'#fee2e2;color:#b91c1c',TRANSFER_OUT:'#ede9fe;color:#6d28d9'};
     if (isReceive) {
       tbody.innerHTML = data.map(t => `<tr>
         <td><input type="checkbox" class="chk-rx" value="${t.id}" onchange="updateSelRx()"/></td>
@@ -702,7 +740,7 @@ async function loadTransactions(view) {
         <td class="text-xs">${t.requestBy||''}</td>
         <td class="text-xs">${t.note||''}</td>
         <td class="no-print"><div class="flex gap-1">
-          <button class="neu-btn p-1 px-2 text-blue-500 text-xs" onclick="editTransaction('${t.id}','${t.type}')"><i class="fas fa-edit"></i></button>
+          ${t.type==='TRANSFER_OUT'?'':`<button class="neu-btn p-1 px-2 text-blue-500 text-xs" onclick="editTransaction('${t.id}','${t.type}')"><i class="fas fa-edit"></i></button>`}
           <button class="neu-btn p-1 px-2 text-red-500 text-xs" onclick="confirmDelete('transaction','${t.id}','รายการ ${t.date}')"><i class="fas fa-trash"></i></button>
         </div></td></tr>`).join('');
     }
@@ -1278,7 +1316,12 @@ function showConfirmDuplicate(msg, data) {
   showConfirmModal(msg + '\nต้องการบันทึกซ้ำหรือไม่?', 'บันทึกซ้ำ', async () => {
     data.note = (data.note||'') + ' [บันทึกซ้ำ]';
     const r2 = await gas('addTransaction', {...data, forceInsert: true});
-    if (r2.ok) toast('บันทึกซ้ำสำเร็จ','success'); else toast(r2.message,'error');
+    if (r2.ok) {
+      toast('บันทึกซ้ำสำเร็จ','success');
+      closeSlidePanel('transaction');
+      await loadAllData();
+      await loadTransactions(data.type==='IN'?'receive':'dispense');
+    } else toast(r2.message,'error');
   });
 }
 
@@ -1357,7 +1400,7 @@ async function deleteSelected(type){
   if(!ids.length){toast('เลือกรายการก่อน','warning');return;}
   showConfirmModal(`ลบ ${ids.length} รายการที่เลือก?`,'ลบทั้งหมด',async()=>{
     const res=await gas('deleteTransactionBatch',ids);
-    if(res.ok){toast(`ลบ ${res.deleted} รายการสำเร็จ`,'success');loadTransactions('receive');loadTransactions('dispense');}
+    if(res.ok){toast(`ลบ ${res.deleted} รายการสำเร็จ`,'success');await loadAllData();loadTransactions('receive');loadTransactions('dispense');}
     else toast(res.message,'error');
   });
 }
@@ -1598,7 +1641,7 @@ async function loadCurrentStockForReset() {
 function renderResetPreview(items) {
   document.getElementById('reset-preview').style.display='block';
   document.getElementById('reset-preview-tbody').innerHTML = items.map((m,i)=>`<tr>
-    <td>${m.nameTH}</td>
+    <td>${m.nameTH}${(m.lot||m.location)?`<div class="text-xs text-gray-400">${m.location||'คลังใน'}${m.lot?' · Lot '+m.lot:''}${m.expDate?' · หมดอายุ '+formatBE(m.expDate):''}</div>`:''}</td>
     <td><input type="number" class="form-input text-xs py-1" style="width:80px" value="${m.qty||0}" onchange="resetStockItems[${i}].qty=Number(this.value)"/></td>
     <td class="text-xs">${m.unit||''}</td>
     <td><button onclick="resetStockItems.splice(${i},1);renderResetPreview(resetStockItems)" class="text-red-400 text-xs"><i class="fas fa-times"></i></button></td>
@@ -1690,4 +1733,110 @@ function downloadText(filename, content) {
   a.download = filename; a.click();
 }
 
-function getCategoryFilterValue
+function getCategoryFilterValue(id) {
+  return document.getElementById(id)?.value || '';
+}
+
+function clearForm(ids) {
+  ids.forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+}
+
+// ข้อมูลสำหรับส่งออก (ใช้ร่วมกันระหว่าง CSV / Excel)
+function getExportRows(type) {
+  const medOf = id => allMedicines.find(m => String(m.id) === String(id)) || {};
+  if (type === 'report') {
+    const cat = getCategoryFilterValue('rpt-cat-filter');
+    const rows = (reportData || []).filter(m => !cat || m.category === cat);
+    return { rows, headers: ['code13','nameTH','category','unit','inQty','outQty','retQty','defQty','stock','inValue','outValue'],
+             name: 'รายงานสรุป_' + document.getElementById('rpt-year').value + '-' + document.getElementById('rpt-month').value };
+  }
+  if (type === 'forecast') {
+    const cat = getCategoryFilterValue('fc-cat-filter');
+    const rows = (forecastData || []).filter(m => !cat || m.category === cat);
+    return { rows, headers: ['code13','nameTH','unit','price','unitPerBox','stock','avgOut','target2months','toOrder','boxes'], name: 'คำนวณเบิกเดือนหน้า' };
+  }
+  const isReceive = type === 'receive';
+  const types = isReceive ? ['IN'] : ['OUT','RETURN_GOOD','RETURN_DEFECT','DEFECT','TRANSFER_OUT'];
+  const from = document.getElementById(isReceive ? 'tx-date-from' : 'tx-out-from')?.value || '';
+  const to   = document.getElementById(isReceive ? 'tx-date-to'   : 'tx-out-to')?.value   || '';
+  const cat  = getCategoryFilterValue(isReceive ? 'rx-cat-filter' : 'out-cat-filter');
+  const rows = allTransactions
+    .filter(t => types.includes(t.type))
+    .filter(t => (!from || t.date.substr(0,7) >= from) && (!to || t.date.substr(0,7) <= to))
+    .filter(t => !cat || medOf(t.medicineId).category === cat)
+    .map(t => ({ ...t, unit: t.unit || medOf(t.medicineId).unit || '' }))
+    .sort((a,b) => (b.date||'').localeCompare(a.date||''));
+  return isReceive
+    ? { rows, headers: ['date','nameTH','lot','expDate','qty','unit','price','totalPrice','location','receivedBy','note'], name: 'รับยาเข้าคลัง' }
+    : { rows, headers: ['date','type','nameTH','lot','expDate','qty','unit','location','requestBy','note'], name: 'เบิกจ่ายยา' };
+}
+
+function exportCSV(type) {
+  const { rows, headers, name } = getExportRows(type);
+  if (!rows.length) { toast('ไม่มีข้อมูลสำหรับส่งออก', 'warning'); return; }
+  downloadText(name + '.csv', arrayToCSV(rows, headers));
+}
+
+function exportExcel(type) {
+  const { rows, headers, name } = getExportRows(type);
+  if (!rows.length) { toast('ไม่มีข้อมูลสำหรับส่งออก', 'warning'); return; }
+  const esc = v => String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><head><meta charset="UTF-8"></head><body>
+    <table border="1"><thead><tr>${headers.map(h => `<th style="background:#dbeafe">${esc(HEADER_TH[h] || h)}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(r => `<tr>${headers.map(h => `<td${['code13','lot'].includes(h)?' style="mso-number-format:\'\\@\'"':''}>${esc(r[h])}</td>`).join('')}</tr>`).join('')}</tbody></table></body></html>`;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['\uFEFF' + html], { type: 'application/vnd.ms-excel' }));
+  a.download = name + '.xls';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+function exportForecastExcel() { exportExcel('forecast'); }
+
+// พิมพ์เฉพาะส่วนที่ต้องการ โดยเปิดหน้าต่างใหม่พร้อมหัวกระดาษหน่วยงาน
+function printHTML(title, innerHTML) {
+  const w = window.open('', '_blank');
+  if (!w) { toast('เบราว์เซอร์บล็อกหน้าต่างพิมพ์ กรุณาอนุญาต Pop-up', 'warning'); return; }
+  const s = appSettings || {};
+  w.document.write(`<!doctype html><html lang="th"><head><meta charset="UTF-8"><title>${title}</title>
+    <link href="https://fonts.googleapis.com/css2?family=Kanit:wght@300;400;600&display=swap" rel="stylesheet">
+    <style>body{font-family:Kanit,sans-serif;font-size:12px;padding:16px;color:#111}
+    h2,h3{margin:0 0 4px}table{width:100%;border-collapse:collapse;margin-top:10px}
+    th,td{border:1px solid #999;padding:4px 6px;text-align:left}th{background:#eef2ff}
+    .no-print,button,input[type=checkbox]{display:none!important}.badge{padding:0;background:none!important}
+    .sign{display:flex;justify-content:space-around;margin-top:48px}.sign div{text-align:center}</style></head><body>
+    <h2>${s.storeName || 'คลังยา รพ.สต.'}</h2><div>${s.storeAddress || ''}</div>
+    <h3 style="margin-top:10px">${title}</h3><div>พิมพ์เมื่อ ${formatBE(new Date().toISOString().split('T')[0])}</div>
+    ${innerHTML}
+    <div class="sign"><div>ลงชื่อ ............................................<br>ผู้จัดทำ</div><div>ลงชื่อ ............................................<br>ผู้ตรวจสอบ</div></div>
+    <script>window.onload=()=>{setTimeout(()=>{window.print();},400)}<\/script></body></html>`);
+  w.document.close();
+}
+
+function tableHTMLWithoutActions(tbodyId) {
+  const table = document.getElementById(tbodyId)?.closest('table');
+  if (!table) return '';
+  const clone = table.cloneNode(true);
+  clone.querySelectorAll('.no-print').forEach(el => el.remove());
+  clone.querySelectorAll('tr').forEach(tr => { const c = tr.firstElementChild; if (c && c.querySelector('input[type=checkbox]')) c.remove(); });
+  return clone.outerHTML;
+}
+
+function printSection(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const title = id === 'expiry-table' ? 'รายการยาใกล้หมดอายุ' : (document.getElementById('page-title')?.textContent || '');
+  printHTML(title, el.innerHTML);
+}
+
+function printReport() {
+  const page = document.querySelector('.page-view[style*="block"]')?.id || '';
+  if (page === 'page-receive') { printHTML('รายงานรับยาเข้าคลัง', tableHTMLWithoutActions('receive-tbody')); return; }
+  const header = document.getElementById('rpt-print-header')?.textContent || 'รายงานสรุปยา';
+  const summary = document.getElementById('rpt-summary');
+  printHTML(header, tableHTMLWithoutActions('report-tbody') +
+    (summary && summary.style.display !== 'none' ? `<p>รวมรับเข้า ${document.getElementById('rpt-total-in').textContent} · รวมจ่ายออก ${document.getElementById('rpt-total-out').textContent} · มูลค่ารับ ${document.getElementById('rpt-val-in').textContent} · มูลค่าจ่าย ${document.getElementById('rpt-val-out').textContent}</p>` : ''));
+}
+
+function printDispenseReport() { printHTML('รายงานเบิกจ่ายยา', tableHTMLWithoutActions('dispense-tbody')); }
+function printForecast() { printHTML('ใบคำนวณเบิกยาเดือนหน้า', tableHTMLWithoutActions('forecast-tbody')); }
