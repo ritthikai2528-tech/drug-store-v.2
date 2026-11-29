@@ -1,0 +1,6 @@
+# ป้องกันการเข้าถึงไฟล์ภายในผ่านเว็บ (Apache)
+<FilesMatch "^(config\.php|config\.sample\.php|cron_notify\.php|docker-compose\.yml|Dockerfile|README\.md)$">
+  Require all denied
+</FilesMatch>
+RedirectMatch 404 ^/?(includes|database|\.git)(/|$)
+DirectoryIndex index.html

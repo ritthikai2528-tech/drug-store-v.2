@@ -1,0 +1,26 @@
+# รันทั้งระบบด้วยคำสั่ง:  docker compose up -d   แล้วเปิด http://localhost:8080/install.php
+services:
+  web:
+    build: .
+    ports: ["8080:80"]
+    environment:
+      DB_HOST: db
+      DB_NAME: drugstore
+      DB_USER: drugstore
+      DB_PASS: drugstore-pass
+    volumes:
+      - uploads:/var/www/html/uploads
+    depends_on: [db]
+  db:
+    image: mariadb:11
+    environment:
+      MARIADB_DATABASE: drugstore
+      MARIADB_USER: drugstore
+      MARIADB_PASSWORD: drugstore-pass
+      MARIADB_ROOT_PASSWORD: root-change-me
+    volumes:
+      - dbdata:/var/lib/mysql
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+volumes:
+  dbdata:
+  uploads:
